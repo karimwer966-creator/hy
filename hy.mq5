@@ -4,9 +4,13 @@
 //|  Note: MTF map uses simple TR average ATR; chart uses Wilder ATR.|
 //|  Backtest counters are In-Sample diagnostics, validate OOS.      |
 //|  v16: Smart Breakout / Fakeout / Retest / Reversal engine.       |
+//|  v17: Advanced Order Flow engine (delta streaks, stacked imbal-  |
+//|       ances, effort/result VSA, climaxes, sweep-delta flips,     |
+//|       Value Area VAH/VAL, EQH/EQL) + HCCE 10-check confirmation  |
+//|       engine + expanded intelligence dashboard.                  |
 //+------------------------------------------------------------------+
 #property copyright "Quantum SMC Gold AI"
-#property version   "16.00"
+#property version   "17.00"
 #property indicator_chart_window
 #property indicator_buffers 12
 #property indicator_plots   4
@@ -82,6 +86,18 @@ input group "=== ORDER FLOW PROXY ==="
 input double InpAbsorptionVolMult     = 1.50;
 input double InpAbsorptionWickRatio   = 0.50;
 input int    InpDivValidBars          = 12;     // Divergence validity (M5-bar eq.)
+input group "=== ADVANCED ORDER FLOW & DASHBOARD (v17) ==="
+input bool   InpOFAdvanced            = true;   // Enable Advanced Order Flow engine
+input double InpClimaxVolMult         = 2.20;   // Climax: volume (x avg20)
+input double InpClimaxRangeATR        = 1.60;   // Climax: range (x ATR)
+input int    InpStackImbBars          = 2;      // Stacked delta imbalance: min bars
+input double InpImbDeltaRatio         = 0.62;   // Imbalance: |delta|/volume per bar
+input int    InpCvdSlopeBars          = 6;      // CVD regime slope window (closed bars)
+input double InpVaPercent             = 70.0;   // Value Area percent (expansion around POC)
+input int    InpDeltaFlipLookback     = 3;      // Bars after sweep for delta flip (closed bars)
+input bool   InpShowVALines           = true;   // Draw VAH/VAL lines
+input bool   InpShowOFPanel           = true;   // Show Order Flow dashboard section
+input bool   InpShowConfEngine        = true;   // Show HCCE confirmation section
 input group "=== DEAD TIME, DST & NEWS ==="
 input bool   InpBlockInDeadTime       = true;
 input bool   InpAutoGMTOffset         = true;
@@ -135,14 +151,14 @@ class CZone : public CObject
 {
 public:
    string   id, type, origin, tags;
-   bool     is_fvg, bull, dead, has_left, inside_prev, high_vol, sweep, absorb, diverg, judas, kz, mtf_conf;
+   bool     is_fvg, bull, dead, has_left, inside_prev, high_vol, sweep, absorb, diverg, judas, kz, mtf_conf, climax;
    int      bar, born, tests, score, peak_score, cooldown, generation, mtf_score;
    double   top, bot;
    CZone()
    {
       type = "OB"; origin = ""; tags = "";
       is_fvg = false; bull = true; dead = false; has_left = false; inside_prev = false;
-      high_vol = false; sweep = false; absorb = false; diverg = false; judas = false; kz = false; mtf_conf = false;
+      high_vol = false; sweep = false; absorb = false; diverg = false; judas = false; kz = false; mtf_conf = false; climax = false;
       bar = 0; born = 0; tests = 0; score = 0; peak_score = 0; cooldown = -100; generation = 0; mtf_score = 0;
       top = 0; bot = 0;
    }
@@ -169,6 +185,13 @@ struct SSetup
    string     zone_id, used_key, fvg_id;
    int        created, confirmed, conf, zone_score, zone_gen, leg_bar, mss_bar;
    double     top, bot, level_top, level_bot, sweep_ext, entry, sl, tp1, tp2, risk, spread_cost, cost, ambig_bonus;
+};
+struct SConf
+{
+   bool   active;
+   int    dir, checks, score;
+   string grade;
+   bool   c[10];
 };
 struct Zone
 {
@@ -209,6 +232,7 @@ datetime gT[];
 double   gO[], gH[], gL[], gC[], gATR[], gADX[], gEMAF[], gEMA[], gVW[], gCV[];
 long     gV[];
 int      gS[];
+double   g_delta[], g_drp[];          // v17: per-bar directional delta proxy & delta/volume ratio
 int      gN = 0, g_off = 0;
 ulong    g_block_hashes[];
 int      g_audit_cursor = 0, g_audit_ticks = 0;
@@ -216,6 +240,7 @@ ulong    g_last_rebuild_ms = 0;
 CArrayObj m_zones, m_liq;
 SSetup    g_set;
 SPlan     g_pbuy, g_psell;
+SConf     g_conf;
 string    g_used[];
 string    g_block = "", g_last_result = "NONE";
 int      g_trend = 0, g_htf = 0, g_h1_trend = 0, g_ema_align = 0, g_bias = 0;
@@ -234,6 +259,13 @@ double   g_vp[];
 long     g_vp_day = -1, g_vp_base = 0;
 int      g_vp_best = -1;
 double   g_poc = 0, g_pv = 0, g_vv = 0;
+// v17 Advanced Order Flow state
+double   g_vah = 0, g_val = 0, g_vp_total = 0;
+int      g_clx_dir = 0, g_clx_bar = -1;
+int      g_imb_dir = 0, g_imb_bars = 0;
+int      g_dstreak = 0;             // consecutive same-sign delta bars
+int      g_er_code = 0;             // last closed-bar effort/result code
+string   g_er_txt = "NORMAL";
 long     g_asia_day = -1;
 double   g_asia_hi = 0, g_asia_lo = 0;
 bool     g_asia_done = false;
@@ -275,6 +307,7 @@ int    curSess = -1, g_row = 0, g_prev_rows = 0, g_mbox_idx = 0, g_prev_mboxes =
 bool   g_map_ready = false, g_zones_are_live = false;
 datetime g_map_time = 0;
 string g_report = "", g_last_alert = "";
+string g_last_conf_key = "";
 // Historical MTF & HTF cache
 STFRates g_hist_r[NTF];
 STFRaw   g_tf_raw[NTF];
@@ -331,6 +364,15 @@ bool ValidateInputs(string &err)
    if(InpEMAFast < 1 || InpEMASlow <= InpEMAFast || InpATRPeriod < 1 || InpADXPeriod < 1 || InpADXChopLevel < 0)
                                                                   { err = "Invalid indicator filter parameters"; return false; }
    if(InpHistoryBars < 300)                                       { err = "InpHistoryBars must be >= 300"; return false; }
+   if(InpMinTradeScore > InpMinGoldenScore)                       { err = "InpMinTradeScore must be <= InpMinGoldenScore"; return false; }
+   if(InpBrxBufferATR < 0 || InpBrxMinScore < 0 || InpBrxMinScore > 100 ||
+      InpBrxHighScore < InpBrxMinScore || InpBrxHighScore > 100)  { err = "Invalid BRX score parameters"; return false; }
+   if(InpBrxFakeBars < 1 || InpBrxRetestBars < 1 || InpBrxMssBars < 1 || InpBrxLevelAge < 1)
+                                                                  { err = "Invalid BRX window parameters"; return false; }
+   if(InpClimaxVolMult <= 0 || InpClimaxRangeATR <= 0 || InpStackImbBars < 1 ||
+      InpImbDeltaRatio <= 0 || InpImbDeltaRatio > 1.0 || InpCvdSlopeBars < 1 ||
+      InpVaPercent < 50.0 || InpVaPercent > 95.0 || InpDeltaFlipLookback < 1)
+                                                                  { err = "Invalid advanced order flow parameters"; return false; }
    return true;
 }
 int BarsFromM5(const int m5_bars)
@@ -630,6 +672,8 @@ void FlowAndProfile(const int i)
    g_pv += (gH[i] + gL[i] + gC[i]) / 3.0 * v;
    g_vv += v;
    gVW[i] = g_pv / g_vv;
+   g_delta[i] = d;
+   g_drp[i]   = (rng > 0) ? d / MathMax(1.0, (double)gV[i]) : 0.0;
    double step = _Point * 25.0, mid = (gH[i] + gL[i]) * 0.5;
    if(DayKey(gT[i]) != g_vp_day)
    {
@@ -638,7 +682,9 @@ void FlowAndProfile(const int i)
       ArrayInitialize(g_vp, 0);
       g_vp_base = (long)MathFloor(mid / step) - POC_BINS / 2;
       g_vp_best = -1;
+      g_vp_total = 0;
    }
+   g_vp_total += v;
    int b_lo = (int)((long)MathFloor(gL[i] / step) - g_vp_base);
    int b_hi = (int)((long)MathFloor(gH[i] / step) - g_vp_base);
    if(b_hi < b_lo) b_hi = b_lo;
@@ -653,6 +699,7 @@ void FlowAndProfile(const int i)
       }
    }
    if(g_vp_best >= 0) g_poc = (g_vp_base + g_vp_best + 0.5) * step;
+   if(InpOFAdvanced) ComputeValueArea();
    int c = i + g_off;
    BufDelta[c] = d;       BufCVD[c] = gCV[i];  BufVWAP[c] = gVW[i];
    BufPOC[c]   = g_poc > 0 ? g_poc : EMPTY_VALUE;
@@ -933,6 +980,138 @@ void Divergence(const int i)
       if(low) g_piv_lo = p; else g_piv_hi = p;
    }
 }
+//================ ADVANCED ORDER FLOW ENGINE (v17 — tick-volume proxies) ================
+// All metrics are ESTIMATES derived from tick volume + candle geometry (no real traded volume
+// exists on XAUUSD CFD/spot feeds). They are behavioral tells, not measurements.
+void ComputeValueArea()
+{
+   g_vah = 0; g_val = 0;
+   if(g_vp_best < 0 || g_vp_total <= 0) return;
+   double target = g_vp_total * InpVaPercent / 100.0;
+   int lo = g_vp_best, hi = g_vp_best;
+   double cum = g_vp[g_vp_best];
+   while(cum < target && (lo > 0 || hi < POC_BINS - 1))
+   {
+      double vl = (lo > 0)          ? g_vp[lo - 1] : -1.0;
+      double vh = (hi < POC_BINS-1) ? g_vp[hi + 1] : -1.0;
+      if(vl <= 0 && vh <= 0) break;
+      if(vh >= vl) { hi++; cum += MathMax(0.0, vh); }
+      else         { lo--; cum += MathMax(0.0, vl); }
+   }
+   double step = _Point * 25.0;
+   g_val = (g_vp_base + lo) * step;
+   g_vah = (g_vp_base + hi + 1.0) * step;
+}
+// Delta-flip tell: liquidity swept N bars ago and the directional delta has flipped since
+// (stop-hunt reversal signature: initiative into the sweep, counter-initiative after it).
+bool SweepDeltaFlip(const int i, const int dir)
+{
+   if(!InpOFAdvanced || i < 2) return false;
+   for(int k = 0; k < m_liq.Total(); k++)
+   {
+      CLiq *q = m_liq.At(k);
+      if(!q.swept) continue;
+      int sb = q.swept_bar;
+      if(sb < 0 || sb > i || sb < i - InpDeltaFlipLookback) continue;
+      if(dir > 0 && !q.is_high && g_delta[sb] < 0 && g_delta[i] > 0) return true;
+      if(dir < 0 &&  q.is_high && g_delta[sb] > 0 && g_delta[i] < 0) return true;
+   }
+   return false;
+}
+string EffortResultText(const int code)
+{
+   switch(code)
+   {
+      case 1: return "DRY-UP";
+      case 2: return "ABSORPTION";
+      case 3: return "INITIATIVE";
+      case 4: return "NO-EFFORT BRK";
+      case 5: return "CHURN";
+   }
+   return "NORMAL";
+}
+void UpdateOrderFlow(const int i)
+{
+   if(i < 1) return;
+   double atr = AtrAt(i);
+   double rng = gH[i] - gL[i];
+   double avg = AvgVol(i);
+   double vol = MathMax(1.0, (double)gV[i]);
+   double dlt = g_delta[i];
+   // consecutive same-sign delta streak
+   if(dlt > 0)      g_dstreak = (g_dstreak > 0) ? g_dstreak + 1 : 1;
+   else if(dlt < 0) g_dstreak = (g_dstreak < 0) ? g_dstreak - 1 : -1;
+   else             g_dstreak = 0;
+   // stacked directional imbalance (delta concentration, not price gap)
+   int sgn = (dlt >=  vol * InpImbDeltaRatio) ? 1 : (dlt <= -vol * InpImbDeltaRatio) ? -1 : 0;
+   if(sgn != 0 && sgn == g_imb_dir) g_imb_bars++;
+   else if(sgn != 0)                { g_imb_dir = sgn; g_imb_bars = 1; }
+   else                             { g_imb_dir = 0;   g_imb_bars = 0; }
+   // effort vs result (VSA-style classification of the closed bar)
+   double effort = (avg > 0) ? vol / avg : 1.0;
+   double result = (atr > 0) ? rng / atr : 0.0;
+   if(effort >= 1.5 && result <= 0.6)        g_er_code = 2; // absorption: effort without result
+   else if(effort >= 1.5 && result >= 1.2)
+      g_er_code = (rng > 0 && MathAbs(gC[i] - gO[i]) >= 0.5 * rng) ? 3 : 5;     // initiative vs churn
+   else if(effort <= 0.6 && result >= 1.2)   g_er_code = 4; // no-effort break: suspicious
+   else if(effort <= 0.5)                    g_er_code = 1; // dry-up
+   else                                      g_er_code = 0;
+   g_er_txt = EffortResultText(g_er_code);
+   // climactic action (context of the last 10 closed bars decides the tell)
+   g_clx_dir = 0;
+   if(avg > 0 && vol >= avg * InpClimaxVolMult && result >= InpClimaxRangeATR && rng > 0)
+   {
+      double cp = (gC[i] - gL[i]) / rng;
+      bool up_leg = (i >= 10 && gC[i] > gC[i - 10]);
+      bool dn_leg = (i >= 10 && gC[i] < gC[i - 10]);
+      if(cp <= 0.35 && up_leg)      g_clx_dir = -1;   // buying climax / upthrust
+      else if(cp >= 0.65 && dn_leg) g_clx_dir = +1;   // selling climax
+      if(g_clx_dir != 0)
+      {
+         g_clx_bar = i;
+         for(int k = 0; k < m_zones.Total(); k++)
+         {
+            CZone *z = m_zones.At(k);
+            if(!z.dead && z.bull == (g_clx_dir > 0) && gL[i] <= z.top && gH[i] >= z.bot) z.climax = true;
+         }
+      }
+   }
+}
+string CvdRegime(const int i, string &arrow)
+{
+   arrow = "|";
+   int k = MathMin(InpCvdSlopeBars, i);
+   if(k < 1) return "FLAT";
+   double slope = gCV[i] - gCV[i - k];
+   double vsum = 0;
+   for(int j = i - k + 1; j <= i; j++) vsum += MathMax(1.0, (double)gV[j]);
+   double thr = 0.02 * vsum;
+   if(slope > thr)  { arrow = "^"; return "RISING"; }
+   if(slope < -thr) { arrow = "v"; return "FALLING"; }
+   return "FLAT";
+}
+// Equal highs / lows (unswept liquidity pools) near the price, if any
+string EqLevels(const double px)
+{
+   int n = m_liq.Total();
+   if(gN < 1 || n < 2) return "";
+   double tol = AtrAt(gN - 1) * 0.12;
+   for(int a = 0; a < n; a++)
+   {
+      CLiq *qa = m_liq.At(a);
+      if(qa.swept) continue;
+      if(qa.is_high && qa.price <= px) continue;
+      if(!qa.is_high && qa.price >= px) continue;
+      for(int b = a + 1; b < n; b++)
+      {
+         CLiq *qb = m_liq.At(b);
+         if(qb.swept || qb.is_high != qa.is_high) continue;
+         if(MathAbs(qa.price - qb.price) <= tol)
+            return StringFormat("%s %.2f", qa.is_high ? "EQH" : "EQL", (qa.price + qb.price) * 0.5);
+      }
+   }
+   return "";
+}
 //================ SCORING & CONTEXT ================
 void Context(const int i)
 {
@@ -1000,6 +1179,7 @@ void ScoreZone(CZone *z, const int i)
    Add(z, s, z.origin == "BOS", 6, "BOS");
    Add(z, s, z.sweep, 15, "SWP");
    Add(z, s, z.absorb, 14, "ABS");
+   Add(z, s, z.climax, 8, "CLX");
    Add(z, s, z.diverg, 10, "DIV");
    Add(z, s, z.judas, 20, "JDS");
    if(g_rng_hi > g_rng_lo)
@@ -1351,7 +1531,6 @@ void Merge(const double px, const double a_d1, const double a_h1, const double a
          if(MathMax(z.top, raw[j].top) - z.bot > mw) break;
          if(z.dir != 0 && raw[j].dir != 0 && z.dir != raw[j].dir) break;
          if(raw[j].dir == 0) has_neutral = true;
-         if(!has_neutral && z.dir == 0 && raw[j].dir != 0) z.dir = raw[j].dir;
          z.top = MathMax(z.top, raw[j].top);
          string id = "|" + TFN[raw[j].tf] + raw[j].tag + "|";
          if(StringFind(seen, id) < 0) { seen += id; sum += raw[j].score; }
@@ -1941,6 +2120,7 @@ void ProcessBar(const int i, const bool live)
    FVG(i);
    Absorption(i);
    Divergence(i);
+   if(InpOFAdvanced) UpdateOrderFlow(i);
    int max_fvg_age = BarsFromM5(90);
    int max_ob_age  = BarsFromM5(InpZoneMaxAge);
    for(int k = m_zones.Total() - 1; k >= 0; k--)
@@ -2113,6 +2293,7 @@ int BrxReversalScore(const int i, const double level, const double extreme, cons
    }
    if(BrxNearMapZone(i, dir)) s += 10;
    if(g_htf != -dir) s += 10;
+   if(SweepDeltaFlip(i, dir)) s += 10;
    return (int)MathMax(0, MathMin(100, s));
 }
 void BrxEmit(const int i, const bool live, const int type, const int dir, const int score, const double sl)
@@ -2559,6 +2740,75 @@ void AnalyzeHighProbZones(const double px, const int bias, const int mss,
          top2 = list[i];
    }
 }
+//================ HIGH-CONFIDENCE CONFIRMATION ENGINE (HCCE v17) ================
+// Weighted 10-check confluence for the currently implied direction. Rule scores, NOT probabilities.
+void EvaluateConfirmation(const int i, const double px, const int bias, const int want, const bool blocked)
+{
+   g_conf.active = false; g_conf.dir = 0; g_conf.checks = 0; g_conf.score = 0; g_conf.grade = "-";
+   for(int k = 0; k < 10; k++) g_conf.c[k] = false;
+   if(i < 60 || want == 0 || px <= 0) return;
+   int dir = want;
+   double atr = AtrAt(i);
+   g_conf.c[0] = (bias == dir);                                     // 1 MTF bias
+   g_conf.c[1] = (g_htf == dir);                                    // 2 HTF trend
+   g_conf.c[2] = (g_trend == dir) ||                                // 3 structure (external or internal MSS)
+                 (g_int_mss == dir && g_int_mss_bar >= 0 && i - g_int_mss_bar <= BarsFromM5(30));
+   bool zq = false;
+   for(int k = 0; k < m_zones.Total() && !zq; k++)
+   {
+      CZone *z = m_zones.At(k);
+      if(z.dead || z.bull != (dir > 0) || z.score < InpMinTradeScore) continue;
+      if(MathMax(0.0, MathMax(z.bot - px, px - z.top)) <= atr * InpMaxZoneDistATR) zq = true;
+   }
+   for(int k = 0; k < ArraySize(zones) && !zq; k++)
+   {
+      if(zones[k].score < InpMapMinScore) continue;
+      if(zones[k].dir != 0 && (zones[k].dir > 0) != (dir > 0)) continue;
+      if(MathMax(0.0, MathMax(zones[k].bot - px, px - zones[k].top)) <= atr * InpMaxZoneDistATR) zq = true;
+   }
+   g_conf.c[3] = zq;                                                // 4 quality zone in reach
+   if(g_rng_hi > g_rng_lo)
+   {
+      double eq = (g_rng_hi + g_rng_lo) * 0.5;
+      g_conf.c[4] = (dir > 0) ? (px <= eq) : (px >= eq);            // 5 discount / premium side
+   }
+   bool swp = false;
+   int lb = BarsFromM5(30);
+   for(int k = 0; k < m_liq.Total() && !swp; k++)
+   {
+      CLiq *q = m_liq.At(k);
+      if(!q.swept || i - q.swept_bar > lb) continue;
+      if((dir > 0 && !q.is_high) || (dir < 0 && q.is_high)) swp = true;
+   }
+   g_conf.c[5] = (swp || g_judas == dir);                           // 6 liquidity engineering taken
+   g_conf.c[6] = SweepDeltaFlip(i, dir) ||                          // 7 order flow confirmation
+                 (g_clx_dir == dir && g_clx_bar >= 0 && i - g_clx_bar <= BarsFromM5(15)) ||
+                 (g_imb_dir == dir && g_imb_bars >= InpStackImbBars);
+   g_conf.c[7] = (g_div == dir && g_div_bar >= 0 && i - g_div_bar <= BarsFromM5(InpDivValidBars)); // 8 CVD divergence
+   double risk0 = MathMax(atr * InpMinRiskATR, atr * 0.9);
+   g_conf.c[8] = (Room(dir > 0, px, risk0, true) >= InpMinRR1);     // 9 room to targets
+   g_conf.c[9] = (!blocked && gADX[i] >= InpADXChopLevel);          // 10 timing / filters
+   int w[10];
+   w[0] = 12; w[1] = 10; w[2] = 14; w[3] = 14; w[4] = 10;
+   w[5] = 12; w[6] = 14; w[7] = 10; w[8] = 8;  w[9] = 6;
+   int passed = 0, wsum = 0;
+   for(int k = 0; k < 10; k++)
+      if(g_conf.c[k]) { passed++; wsum += w[k]; }
+   g_conf.active = true; g_conf.dir = dir; g_conf.checks = passed;
+   g_conf.score = (int)MathMin(100, MathRound((double)wsum / 110.0 * 100.0));
+   g_conf.grade = (passed >= 9) ? "A+" : (passed >= 8) ? "A" : (passed >= 6) ? "B" : (passed >= 4) ? "C" : "D";
+   if(g_conf.checks >= 8 && !g_tester)
+   {
+      string key = StringFormat("%d_%I64d", g_conf.dir, (long)gT[i]);
+      if(key != g_last_conf_key)
+      {
+         g_last_conf_key = key;
+         if(InpAlertScenario)
+            Alert(StringFormat("[QSMC] %s HCCE %s %s %d/10", _Symbol,
+                               g_conf.dir > 0 ? "BUY" : "SELL", g_conf.grade, g_conf.checks));
+      }
+   }
+}
 //================ GRAPHICS (FLICKER-FREE) ================
 void Say(const string text, const color col)
 {
@@ -2620,12 +2870,16 @@ string PlanLine(const SPlan &p)
 void Level(const string key, const double price, const color col, const string txt)
 {
    string n = DYN + key;
-   ObjectCreate(0, n, OBJ_HLINE, 0, 0, price);
+   if(ObjectFind(0, n) < 0)
+   {
+      ObjectCreate(0, n, OBJ_HLINE, 0, 0, price);
+      ObjectSetInteger(0, n, OBJPROP_STYLE, STYLE_DASH);
+      ObjectSetInteger(0, n, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, n, OBJPROP_HIDDEN, true);
+   }
+   ObjectSetDouble(0, n, OBJPROP_PRICE, 0, price);   // always re-position (SL moves to BE after TP1)
    ObjectSetInteger(0, n, OBJPROP_COLOR, col);
-   ObjectSetInteger(0, n, OBJPROP_STYLE, STYLE_DASH);
    ObjectSetString(0, n, OBJPROP_TEXT, txt);
-   ObjectSetInteger(0, n, OBJPROP_SELECTABLE, false);
-   ObjectSetInteger(0, n, OBJPROP_HIDDEN, true);
 }
 void DrawZones()
 {
@@ -2774,16 +3028,16 @@ void Render()
       ObjectCreate(0, bg, OBJ_RECTANGLE_LABEL, 0, 0, 0);
       ObjectSetInteger(0, bg, OBJPROP_XDISTANCE, InpPanelX);
       ObjectSetInteger(0, bg, OBJPROP_YDISTANCE, InpPanelY);
-      ObjectSetInteger(0, bg, OBJPROP_XSIZE, 570);
+      ObjectSetInteger(0, bg, OBJPROP_XSIZE, 640);
       ObjectSetInteger(0, bg, OBJPROP_BGCOLOR, C'12,14,22');
       ObjectSetInteger(0, bg, OBJPROP_BORDER_TYPE, BORDER_FLAT);
       ObjectSetInteger(0, bg, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, bg, OBJPROP_HIDDEN, true);
    }
-   else ObjectSetInteger(0, bg, OBJPROP_XSIZE, 570);
+   else ObjectSetInteger(0, bg, OBJPROP_XSIZE, 640);
 
    string emode = (InpEntryMode == MODE_HYBRID) ? "HYBRID" : (InpEntryMode == MODE_MSS_FVG ? "MSS+FVG" : "REJ");
-   Say("QSMC GOLD UNIFIED v16.00 [" + emode + "] - ANALYSIS ONLY", clrGold);
+   Say("QSMC GOLD UNIFIED v17.00 [ADV-OF] - ANALYSIS ONLY", clrGold);
    double px = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    RefreshLiveRates();
    int na = g_live_m15_n, nb = g_live_m5_n;
@@ -2901,6 +3155,33 @@ void Render()
    string jds_str  = (g_judas != 0) ? Side(g_judas) : "-";
    Say(StringFormat("Asia:%s | Prev:%s | Judas:%s", asia_str, prev_str, jds_str), clrSilver);
 
+   if(InpShowOFPanel && InpOFAdvanced)
+   {
+      int li = gN - 1;
+      double dnow = (li >= 0) ? g_delta[li] : 0.0;
+      double dpct = (li >= 0) ? g_drp[li] * 100.0 : 0.0;
+      string carr = "|";
+      string reg = CvdRegime(li, carr);
+      color dc = (dnow > 0) ? clrLime : (dnow < 0) ? clrTomato : clrSilver;
+      Say("--- ORDER FLOW (Tick-Vol Proxy) ---", clrGold);
+      Say(StringFormat("Delta %+.0f (%+.1f%%) | Streak %+d | CVD %s %s",
+                       dnow, dpct, g_dstreak, reg, carr), dc);
+      string imb = (g_imb_dir != 0 && g_imb_bars >= InpStackImbBars)
+                   ? StringFormat("%s x%d", g_imb_dir > 0 ? "BUY-IMB" : "SELL-IMB", g_imb_bars) : "-";
+      string flp = SweepDeltaFlip(li, 1) ? "FLIP+ after sweep"
+                 : SweepDeltaFlip(li, -1) ? "FLIP- after sweep" : "-";
+      string clx = (g_clx_dir != 0 && li - g_clx_bar >= 0 && li - g_clx_bar <= BarsFromM5(15))
+                   ? StringFormat("%s CLIMAX %db ago", g_clx_dir > 0 ? "BULL" : "BEAR", li - g_clx_bar) : "-";
+      Say(StringFormat("Imbalance: %s | DeltaFlip: %s | Climax: %s", imb, flp, clx), clrAqua);
+      string va_s = (g_vah > g_val && g_val > 0) ? StringFormat("%.2f - %.2f", g_val, g_vah) : "-";
+      Say(StringFormat("Effort/Result: %s | ValueArea: %s | POC %.2f", g_er_txt, va_s, g_poc), clrSilver);
+   }
+   if(InpOFAdvanced && InpShowVALines && g_vah > g_val && g_val > 0)
+   {
+      Level("LV_VAH", g_vah, clrSlateGray, "VAH");
+      Level("LV_VAL", g_val, clrSlateGray, "VAL");
+   }
+
    Say(StringFormat("Struct %s | EMAs %s | Bias %+d ADX %.0f | POC %.2f",
                     Side(g_trend), Side(g_ema_align), g_bias, gADX[gN-1], g_poc), clrSilver);
    if(res >= 0)
@@ -2920,7 +3201,8 @@ void Render()
       if(q.is_high && q.price > px && (lu == 0 || q.price < lu)) lu = q.price;
       if(!q.is_high && q.price < px && (ld == 0 || q.price > ld)) ld = q.price;
    }
-   Say(StringFormat("LIQ above %.2f | below %.2f", lu, ld), clrSilver);
+   string eqs = EqLevels(px);
+   Say(StringFormat("LIQ above %.2f | below %.2f%s", lu, ld, eqs == "" ? "" : " | " + eqs), clrSilver);
 
    // ===== 2. TOP 2 HIGH-PROBABILITY ZONES =====
    Say("--- TOP 2 HIGH-PROBABILITY ZONES (SUP / RES / BRKOUT) ---", clrGold);
@@ -3019,6 +3301,8 @@ void Render()
                     qpts, q1?"+":"-", q2?"+":"-", q3?"+":"-", q4?"+":"-", q5?"+":"-"),
        qpts >= 4 ? clrLime : (qpts >= 3 ? clrYellow : clrSilver));
 
+   EvaluateConfirmation(gN - 1, px, bias, want, is_dead);
+
    string why = "", verdict = "";
    color vc = clrYellow;
    if(Blocked(gN-1, true, why))           { verdict = "STAND ASIDE: " + why; vc = clrOrange; }
@@ -3035,8 +3319,30 @@ void Render()
    }
    else if(pts == 3)                      verdict = "WATCH " + Side(want) + " 3/5";
    else                                   verdict = "WEAK " + Side(want) + " " + IntegerToString(pts) + "/5: stay out";
-   Say(">> " + verdict, vc);
+   string conf_sfx = "";
+   if(g_conf.active && g_conf.dir == want && want != 0)
+      conf_sfx = StringFormat(" [HCCE %s %d/10]", g_conf.grade, g_conf.checks);
+   Say(">> " + verdict + conf_sfx, vc);
    Say(StringFormat("MTF%s CHART%s ZONE%s MSS%s ROOM%s", c1?"+":"-", c2?"+":"-", c3?"+":"-", c4?"+":"-", c5?"+":"-"), clrSilver);
+
+   if(InpShowConfEngine)
+   {
+      Say("--- HIGH-CONFIDENCE CONFIRMATION (HCCE) ---", clrGold);
+      if(!g_conf.active || g_conf.dir == 0)
+         Say("Direction: NONE (no aligned bias)", clrSilver);
+      else
+      {
+         color gc = (g_conf.checks >= 8) ? clrLime : (g_conf.checks >= 6) ? clrYellow : clrSilver;
+         Say(StringFormat("Dir: %s | Checks %d/10 | Grade %s | Weighted %d",
+                          g_conf.dir > 0 ? "BUY" : "SELL", g_conf.checks, g_conf.grade, g_conf.score), gc);
+         Say(StringFormat("MTF[%s] HTF[%s] STRC[%s] ZONE[%s] PDSC[%s]",
+                          g_conf.c[0] ? "+" : "-", g_conf.c[1] ? "+" : "-", g_conf.c[2] ? "+" : "-",
+                          g_conf.c[3] ? "+" : "-", g_conf.c[4] ? "+" : "-"), clrAqua);
+         Say(StringFormat("SWP[%s] OFLW[%s] CVDV[%s] ROOM[%s] TIME[%s]",
+                          g_conf.c[5] ? "+" : "-", g_conf.c[6] ? "+" : "-", g_conf.c[7] ? "+" : "-",
+                          g_conf.c[8] ? "+" : "-", g_conf.c[9] ? "+" : "-"), clrAqua);
+      }
+   }
 
    BrxPanel(px);
 
@@ -3108,6 +3414,7 @@ void Export()
               "Apply the 5-question institutional framework (S/R Flip/Sweep, Retest, FVG/OB, H1/H4+EMA alignment, M5 MSS).\n"
               "Say BUY, SELL or NO TRADE, give the strongest reason against it, and the exact invalidation level.\n"
               "Scores are rule scores, not probabilities.\n"
+              "The CONFIRMATION (HCCE) grade is a weighted 10-check confluence score for the implied direction.\n"
               "Order flow & POC are Estimated Tick-Volume Proxies (uniform candle-range distribution), NOT real volume profile.\n"
               "Backtest stats are In-Sample diagnostics using Conservative SL-First rule on intrabar conflicts.\n\n";
    s += StringFormat("Symbol %s %s | Server time %s | Bid %.2f | Spread %d | Comm %.2f | Slip %.1f pts\n",
@@ -3125,6 +3432,23 @@ void Export()
         AuditLine("Z80-89", g_zn[2], g_zw[2], g_zr[2], g_zgr[2]) + " | " + AuditLine("Z90+", g_zn[3], g_zw[3], g_zr[3], g_zgr[3]) + "\n";
    s += AuditLine("C>=78", g_n[0], g_w[0], g_r[0], g_rg[0]) + " | " + AuditLine("C65-77", g_n[1], g_w[1], g_r[1], g_rg[1]) + " | " +
         AuditLine("C<65", g_n[2], g_w[2], g_r[2], g_rg[2]) + "\n";
+   s += "\nORDER FLOW (v17 tick-volume proxies)\n";
+   int li = gN - 1;
+   string carr = "|";
+   string reg = (li >= 0) ? CvdRegime(li, carr) : "N/A";
+   string imb_s = (g_imb_dir != 0 && g_imb_bars >= InpStackImbBars)
+                  ? StringFormat("%s x%d", g_imb_dir > 0 ? "BUY" : "SELL", g_imb_bars) : "NONE";
+   s += StringFormat("Delta %+.0f (%+.1f%%) | Streak %+d | CVD %s %s | Imbalance %s | E/R %s\n",
+                     (li >= 0) ? g_delta[li] : 0.0, (li >= 0) ? g_drp[li] * 100.0 : 0.0,
+                     g_dstreak, reg, carr, imb_s, g_er_txt);
+   s += StringFormat("Climax: %s (%db ago) | DeltaFlip+ %s | DeltaFlip- %s | VA %.2f-%.2f | POC %.2f\n",
+                     (g_clx_dir > 0 ? "BULL" : g_clx_dir < 0 ? "BEAR" : "NONE"),
+                     (g_clx_bar >= 0 && li >= 0 && li >= g_clx_bar) ? li - g_clx_bar : -1,
+                     SweepDeltaFlip(li, 1) ? "YES" : "NO", SweepDeltaFlip(li, -1) ? "YES" : "NO",
+                     g_val, g_vah, g_poc);
+   s += StringFormat("CONFIRMATION: dir %s | checks %d/10 | grade %s | weighted %d\n",
+                     g_conf.dir > 0 ? "BUY" : g_conf.dir < 0 ? "SELL" : "NONE",
+                     g_conf.checks, g_conf.grade, g_conf.score);
    s += "\nMTF ZONES\n";
    for(int k = 0; k < ArraySize(zones); k++)
       s += StringFormat("%.2f-%.2f dir %+d score %d %s %s\n", zones[k].bot, zones[k].top, zones[k].dir, zones[k].score, TFN[zones[k].tf], zones[k].tag);
@@ -3310,7 +3634,7 @@ int OnInit()
    LoadNews();
    ChartSetInteger(0, CHART_FOREGROUND, false);
    EventSetTimer(2);
-   IndicatorSetString(INDICATOR_SHORTNAME, "QuantumSMC Gold Unified v16.0");
+   IndicatorSetString(INDICATOR_SHORTNAME, "QuantumSMC Gold Unified v17.0");
    return INIT_SUCCEEDED;
 }
 void OnDeinit(const int reason)
@@ -3344,6 +3668,12 @@ void Reset()
    for(int s = 0; s < 2; s++) { g_brk[s] = -1; g_leg[s] = -1; g_org[s] = ""; g_swp[s] = false; }
    g_piv_lo = -1; g_piv_hi = -1; g_div = 0; g_div_bar = -1;
    g_vp_day = -1; g_vp_best = -1; g_poc = 0; g_pv = 0; g_vv = 0;
+   g_vah = 0; g_val = 0; g_vp_total = 0;
+   g_clx_dir = 0; g_clx_bar = -1; g_imb_dir = 0; g_imb_bars = 0; g_dstreak = 0;
+   g_er_code = 0; g_er_txt = "NORMAL"; g_last_conf_key = "";
+   g_conf.active = false; g_conf.dir = 0; g_conf.checks = 0; g_conf.score = 0; g_conf.grade = "-";
+   for(int cc = 0; cc < 10; cc++) g_conf.c[cc] = false;
+   // NOTE: g_delta/g_drp are NOT shrunk here — they must stay sized with gT (resized in OnCalculate)
    g_asia_day = -1; g_asia_hi = 0; g_asia_lo = 0; g_asia_done = false; g_judas = 0;
    g_set.active = false; g_set.state = ST_NONE; g_set.zone_id = ""; g_set.used_key = ""; g_set.fvg_id = "";
    g_set.zone_gen = 0; g_set.is_mss_mode = false; g_set.is_mtf_level = false;
@@ -3456,6 +3786,8 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
          ArrayResize(gADX, target_sz, res); ArrayResize(gEMAF, target_sz, res);
          ArrayResize(gEMA, target_sz, res); ArrayResize(gVW, target_sz, res);
          ArrayResize(gCV, target_sz, res);
+         ArrayResize(g_delta, target_sz, res);
+         ArrayResize(g_drp, target_sz, res);
       }
       for(int c = from; c <= closed; c++)
       {
